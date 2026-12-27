@@ -10,7 +10,16 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from sculta_api import Assembly, ScultaOperationError, _run_sculta, box, cylinder
+from sculta_api import (
+    Assembly,
+    ScultaOperationError,
+    _run_sculta,
+    box,
+    cylinder,
+    hull,
+    merge,
+    sphere,
+)
 
 
 class TestScultaPythonApi(unittest.TestCase):
@@ -70,6 +79,64 @@ class TestScultaPythonApi(unittest.TestCase):
         self.assertIn("wipeout_iter_3", str(ctx.exception))
         # Original `plate` is untouched and still inspects cleanly
         self.assertAlmostEqual(plate.volume(), raw_vol, delta=1e-3)
+
+    def test_mismatched_units_are_rejected(self) -> None:
+        plate = box(100, 100, 10, unit="mm")
+        pin = cylinder(radius=1, height=50, unit="in")
+        combine = {
+            "cut": lambda: plate.cut(pin),
+            "add": lambda: plate.add(pin),
+            "intersect": lambda: plate.intersect(pin),
+            "hull": lambda: hull(plate, pin),
+            "merge": lambda: merge(plate, pin),
+            "hull unit": lambda: hull(plate, unit="in"),
+            "Assembly": lambda: Assembly(unit="mm").add("pin", pin),
+            "nested": lambda: plate.cut(box(1, 1, 1).add(pin)),
+        }
+        for name, build in combine.items():
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "units do not match"):
+                build()
+
+        asm = Assembly().add("plate", plate)
+        with self.assertRaises(ValueError):
+            asm.add("pin", pin)
+        self.assertNotIn("pin", asm.to_pipe()[0])
+
+    def test_unspecified_and_equivalent_units_combine(self) -> None:
+        self.assertEqual(box(1, 1, 1).unit, "m")
+        self.assertEqual(box(9, 9, 9, unit="mm").cut(cylinder(1, 20)).unit, "mm")
+        self.assertEqual(box(9, 9, 9).cut(cylinder(1, 20, unit="mm")).unit, "mm")
+        self.assertEqual(hull(box(1, 1, 1), sphere(1, unit="cm")).unit, "cm")
+        self.assertEqual(box(9, 9, 9, unit="in").cut(cylinder(1, 20, unit="Inches")).unit, "in")
+        self.assertIn('units("mm")', Assembly(unit="mm").add("pin", cylinder(1, 2)).to_pipe()[0])
+        self.assertIn('units("mm")', Assembly().add("b", box(1, 1, 1, unit="mm")).to_pipe()[0])
+        self.assertIn('units("m")', Assembly().add("b", box(1, 1, 1)).to_pipe()[0])
+
+    def test_invalid_arguments_name_the_argument(self) -> None:
+        cube = box(1, 1, 1)
+        nan, inf = float("nan"), float("inf")
+        cases = {
+            "material name": lambda: cube.material('Steel "A36"'),
+            "bevel edges": lambda: cube.bevel("top\nrim", 0.1),
+            "material color": lambda: cube.material("steel", color=(nan, 0, 0)),
+            "material roughness": lambda: cube.material("steel", roughness=inf),
+            "bevel width": lambda: cube.bevel("vertical", nan),
+            "shell thickness": lambda: cube.shell(inf),
+            "translation": lambda: cube.translated(0, -inf, 0),
+            "rotation angle": lambda: cube.rotated(0, 0, nan),
+            "scale factor": lambda: cube.scaled(nan),
+            "box_uv scale": lambda: cube.box_uv(nan),
+            "box size": lambda: box(nan, 1, 1),
+            "box z0": lambda: box(1, 1, 1, z0=nan),
+            "cylinder radius": lambda: cylinder(nan, 1),
+            "cylinder height": lambda: cylinder(1, inf),
+            "sphere radius": lambda: sphere(nan),
+        }
+        for argument, build in cases.items():
+            with self.subTest(argument), self.assertRaisesRegex(ValueError, f"^{argument} must"):
+                build()
+
+        self.assertTrue(cube.material("Steel A36").bevel("vertical", 0.1).inspect().watertight)
 
 
 if __name__ == "__main__":

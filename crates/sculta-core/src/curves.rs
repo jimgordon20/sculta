@@ -723,32 +723,6 @@ pub(crate) fn tag_extrude_2d_loop_surfaces(
     let z_mid = 0.5 * (z_lo + z_hi);
     let mut tagged = vec![false; k];
 
-    // Fast path: full closed circular loop (e.g. circle2d with >= 8 segments).
-    if k >= 8 {
-        if let Some((cx, cy, r)) = circumcircle_2d(pts[0], pts[k / 3], pts[(2 * k) / 3]) {
-            let tol = 1e-5 * r.max(1.0);
-            let all_on = pts
-                .iter()
-                .all(|&(x, y)| ((x - cx).hypot(y - cy) - r).abs() <= tol);
-            if all_on {
-                let area = poly_area_2d(pts);
-                let same_sense = area > 0.0;
-                let sid = m.add_surface(AnalyticSurface::cylinder(
-                    Vec3::new(cx, cy, z_mid),
-                    Vec3::Z,
-                    r,
-                ));
-                let sr = SurfaceRef::new(sid, same_sense);
-                for f in m.faces.iter_mut().skip(face_start).take(k) {
-                    f.surface = Some(sr);
-                }
-                return;
-            }
-        }
-    }
-
-    // General path: detect maximal circular arc runs of >= 3 consecutive chords (e.g. rect2d(r=),
-    // fillet2d, slot2d, or cut2d(circle2d) notches).
     let edge_dir = |i: usize| -> (f64, f64, f64) {
         let a = pts[i];
         let b = pts[(i + 1) % k];
@@ -773,6 +747,38 @@ pub(crate) fn tag_extrude_2d_loop_surfaces(
     let min_ang = 0.5_f64.to_radians();
     let max_ang = 30.0_f64.to_radians();
 
+    // Fast path: full closed circular loop (e.g. circle2d with >= 8 segments).
+    let (min_len, max_len) = (0..k).map(|i| edge_dir(i).2).fold(
+        (f64::INFINITY, 0.0_f64),
+        |(lo, hi), len| (lo.min(len), hi.max(len)),
+    );
+    let circular = max_len <= 1.25 * min_len
+        && (0..k).all(|v| turn_angle(v).abs() <= max_ang + 1e-9);
+    if k >= 8 && circular {
+        if let Some((cx, cy, r)) = circumcircle_2d(pts[0], pts[k / 3], pts[(2 * k) / 3]) {
+            let tol = 1e-5 * r.max(1.0);
+            let all_on = pts
+                .iter()
+                .all(|&(x, y)| ((x - cx).hypot(y - cy) - r).abs() <= tol);
+            if all_on {
+                let area = poly_area_2d(pts);
+                let same_sense = area > 0.0;
+                let sid = m.add_surface(AnalyticSurface::cylinder(
+                    Vec3::new(cx, cy, z_mid),
+                    Vec3::Z,
+                    r,
+                ));
+                let sr = SurfaceRef::new(sid, same_sense);
+                for f in m.faces.iter_mut().skip(face_start).take(k) {
+                    f.surface = Some(sr);
+                }
+                return;
+            }
+        }
+    }
+
+    // General path: detect maximal circular arc runs of >= 3 consecutive chords (e.g. rect2d(r=),
+    // fillet2d, slot2d, or cut2d(circle2d) notches).
     for seed in 0..k {
         if tagged[seed] {
             continue;
@@ -863,6 +869,42 @@ pub(crate) fn tag_extrude_2d_loop_surfaces(
             let p0 = m.verts[m.faces[fi].verts[0]];
             let sid = m.add_surface(AnalyticSurface::plane(p0, n));
             m.faces[fi].surface = Some(SurfaceRef::new(sid, true));
+        }
+    }
+}
+
+pub fn flatten_polygon_walls(m: &mut PolyMesh, polygons: &[(usize, f64)]) {
+    if polygons.is_empty() {
+        return;
+    }
+    for sid in 0..m.surfaces.len() {
+        let AnalyticSurface::Cylinder { axis, radius, .. } = m.surfaces[sid] else {
+            continue;
+        };
+        let axis = axis.normalized();
+        let walls: Vec<usize> = (0..m.faces.len())
+            .filter(|&fi| m.faces[fi].surface.is_some_and(|sr| sr.id as usize == sid))
+            .collect();
+        let tol = 1e-6 * radius.max(1e-6);
+        let is_polygon = polygons.iter().any(|&(sides, r)| {
+            let chord = 2.0 * r * (std::f64::consts::PI / sides as f64).sin();
+            (r - radius).abs() <= tol
+                && walls.iter().all(|&fi| {
+                    let fv = &m.faces[fi].verts;
+                    (0..fv.len()).all(|i| {
+                        let e = m.verts[fv[(i + 1) % fv.len()]] - m.verts[fv[i]];
+                        let across = (e - axis * e.dot(axis)).len();
+                        across <= tol || (across - chord).abs() <= tol
+                    })
+                })
+        });
+        if !is_polygon {
+            continue;
+        }
+        for fi in walls {
+            let n = m.face_normal(fi);
+            let id = m.add_surface(AnalyticSurface::plane(m.verts[m.faces[fi].verts[0]], n));
+            m.faces[fi].surface = Some(SurfaceRef::new(id, true));
         }
     }
 }

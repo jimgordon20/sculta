@@ -20,6 +20,7 @@ Example:
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -65,8 +66,43 @@ class PartStats:
     size: tuple[float, float, float]
 
 
-def _fmt(v: float) -> str:
-    return f"{float(v):.12g}"
+def _fmt(v: float, what: str) -> str:
+    number = float(v)
+    if not math.isfinite(number):
+        raise ValueError(f"{what} must be a finite number, got {number}")
+    return f"{number:.12g}"
+
+
+def _str(v: str, what: str) -> str:
+    if any(c in v for c in '"\r\n'):
+        raise ValueError(f"{what} must not contain '\"' or newlines, got {v!r}")
+    return f'"{v}"'
+
+
+_UNIT_ALIASES = {
+    alias: symbol
+    for symbol, aliases in {
+        "m": "meter meters metre metres",
+        "mm": "millimeter millimeters millimetre millimetres",
+        "cm": "centimeter centimeters centimetre centimetres",
+        "um": "micron microns micrometer micrometers micrometre micrometres",
+        "in": "inch inches",
+        "ft": "foot feet",
+    }.items()
+    for alias in aliases.split()
+}
+
+
+def _shared_unit(operation: str, *units: str | None) -> str | None:
+    explicit = [u for u in units if u is not None]
+    names = [u.strip().lower() for u in explicit]
+    symbols = list(dict.fromkeys(_UNIT_ALIASES.get(n, n) for n in names))
+    if len(symbols) > 1:
+        raise ValueError(
+            f"{operation}: units do not match ({', '.join(symbols)}); "
+            "build every shape in the same unit"
+        )
+    return explicit[0] if explicit else None
 
 
 def _find_sculta_bin(explicit: str | os.PathLike[str] | None = None) -> str:
@@ -191,7 +227,7 @@ class Shape:
         self,
         expr: str,
         *,
-        unit: str = "m",
+        unit: str | None = None,
         steps: tuple[_Step, ...] = (),
         bin_path: str | os.PathLike[str] | None = None,
     ) -> None:
@@ -202,21 +238,33 @@ class Shape:
 
     @property
     def unit(self) -> str:
-        return self._unit
+        return self._unit or "m"
 
-    def _pipe(self, op_expr: str, op_name: str, label: str | None = None) -> Shape:
+    def _pipe(
+        self,
+        op_expr: str,
+        op_name: str,
+        label: str | None = None,
+        *,
+        other: Shape | None = None,
+    ) -> Shape:
+        unit = self._unit
+        if other is not None:
+            unit = _shared_unit(op_name, self._unit, other._unit)
         return Shape(
             f"({self._expr}) | {op_expr}",
-            unit=self._unit,
+            unit=unit,
             steps=self._steps + (_Step(op=op_name, expr=op_expr, label=label),),
             bin_path=self._bin_path,
         )
 
     def translated(self, x: float, y: float, z: float, *, label: str | None = None) -> Shape:
-        return self._pipe(f"move({_fmt(x)}, {_fmt(y)}, {_fmt(z)})", "move", label)
+        args = ", ".join(_fmt(v, "translation") for v in (x, y, z))
+        return self._pipe(f"move({args})", "move", label)
 
     def rotated(self, rx: float, ry: float, rz: float, *, label: str | None = None) -> Shape:
-        return self._pipe(f"rot({_fmt(rx)}, {_fmt(ry)}, {_fmt(rz)})", "rot", label)
+        args = ", ".join(_fmt(v, "rotation angle") for v in (rx, ry, rz))
+        return self._pipe(f"rot({args})", "rot", label)
 
     def scaled(
         self,
@@ -228,30 +276,41 @@ class Shape:
     ) -> Shape:
         sy_v = sx if sy is None else sy
         sz_v = sy_v if sz is None else sz
-        return self._pipe(f"scale({_fmt(sx)}, {_fmt(sy_v)}, {_fmt(sz_v)})", "scale", label)
+        args = ", ".join(_fmt(v, "scale factor") for v in (sx, sy_v, sz_v))
+        return self._pipe(f"scale({args})", "scale", label)
 
     def cut(self, other: Shape, *, label: str | None = None) -> Shape:
-        return self._pipe(f"cut({other._expr})", "cut", label or f"cut#{len(self._steps)}")
+        return self._pipe(
+            f"cut({other._expr})", "cut", label or f"cut#{len(self._steps)}", other=other
+        )
 
     def add(self, other: Shape, *, label: str | None = None) -> Shape:
-        return self._pipe(f"add({other._expr})", "add", label or f"add#{len(self._steps)}")
+        return self._pipe(
+            f"add({other._expr})", "add", label or f"add#{len(self._steps)}", other=other
+        )
 
     def intersect(self, other: Shape, *, label: str | None = None) -> Shape:
         return self._pipe(
-            f"intersect({other._expr})", "intersect", label or f"intersect#{len(self._steps)}"
+            f"intersect({other._expr})",
+            "intersect",
+            label or f"intersect#{len(self._steps)}",
+            other=other,
         )
 
     def bevel(
         self, edges: str, width: float, segs: int = 1, *, label: str | None = None
     ) -> Shape:
-        return self._pipe(f'bevel("{edges}", {_fmt(width)}, segs={int(segs)})', "bevel", label)
+        args = f"{_str(edges, 'bevel edges')}, {_fmt(width, 'bevel width')}, segs={int(segs)}"
+        return self._pipe(f"bevel({args})", "bevel", label)
 
     def shell(self, thickness: float, *, open_top: bool = True, label: str | None = None) -> Shape:
         ot = "true" if open_top else "false"
-        return self._pipe(f"shell({_fmt(thickness)}, open_top={ot})", "shell", label)
+        return self._pipe(
+            f"shell({_fmt(thickness, 'shell thickness')}, open_top={ot})", "shell", label
+        )
 
     def box_uv(self, scale: float = 1.0, *, label: str | None = None) -> Shape:
-        return self._pipe(f"box_uv(scale={_fmt(scale)})", "box_uv", label)
+        return self._pipe(f"box_uv(scale={_fmt(scale, 'box_uv scale')})", "box_uv", label)
 
     def material(
         self,
@@ -262,11 +321,12 @@ class Shape:
         roughness: float = 0.5,
         label: str | None = None,
     ) -> Shape:
-        args = [f'"{name}"']
+        args = [_str(name, "material name")]
         if color is not None:
-            args.append(f"color=({_fmt(color[0])}, {_fmt(color[1])}, {_fmt(color[2])})")
-        args.append(f"metallic={_fmt(metallic)}")
-        args.append(f"roughness={_fmt(roughness)}")
+            rgb = ", ".join(_fmt(c, "material color") for c in (color[0], color[1], color[2]))
+            args.append(f"color=({rgb})")
+        args.append(f"metallic={_fmt(metallic, 'material metallic')}")
+        args.append(f"roughness={_fmt(roughness, 'material roughness')}")
         return self._pipe(f"mat({', '.join(args)})", "mat", label)
 
     def to_pipe(self, name: str = "part", *, include_units: bool = True) -> tuple[str, list[tuple[int, str]]]:
@@ -274,7 +334,7 @@ class Shape:
         lines: list[str] = []
         labels: list[tuple[int, str]] = []
         if include_units:
-            lines.append(f'units("{self._unit}")')
+            lines.append(f'units("{self.unit}")')
         if not self._steps:
             lines.append(f"{name} = {self._expr}")
             labels.append((len(lines), name))
@@ -381,17 +441,21 @@ class Shape:
 class Assembly:
     """Named multi-part assembly exported cleanly with `--scene`."""
 
-    def __init__(self, *, unit: str = "m", bin_path: str | os.PathLike[str] | None = None) -> None:
+    def __init__(
+        self, *, unit: str | None = None, bin_path: str | os.PathLike[str] | None = None
+    ) -> None:
         self._unit = unit
         self._bin_path = bin_path
         self._parts: list[tuple[str, Shape]] = []
 
     def add(self, name: str, shape: Shape) -> Assembly:
+        self._unit = _shared_unit(f"Assembly.add({name!r})", self._unit, shape._unit)
         self._parts.append((name, shape))
         return self
 
     def to_pipe(self) -> tuple[str, list[tuple[int, str]]]:
-        lines = [f'units("{self._unit}")']
+        unit = self._unit or "m"
+        lines = [f'units("{unit}")']
         labels: list[tuple[int, str]] = []
         for name, shape in self._parts:
             sub_script, sub_labels = shape.to_pipe(name, include_units=False)
@@ -414,12 +478,13 @@ def box(
     sy: float,
     sz: float,
     *,
-    unit: str = "m",
+    unit: str | None = None,
     z0: float | None = None,
     bin_path: str | os.PathLike[str] | None = None,
 ) -> Shape:
-    extra = f", z0={_fmt(z0)}" if z0 is not None else ""
-    return Shape(f"box({_fmt(sx)}, {_fmt(sy)}, {_fmt(sz)}{extra})", unit=unit, bin_path=bin_path)
+    extra = f", z0={_fmt(z0, 'box z0')}" if z0 is not None else ""
+    size = ", ".join(_fmt(v, "box size") for v in (sx, sy, sz))
+    return Shape(f"box({size}{extra})", unit=unit, bin_path=bin_path)
 
 
 def cylinder(
@@ -428,13 +493,14 @@ def cylinder(
     *,
     segs: int = 32,
     axis: str = "z",
-    unit: str = "m",
+    unit: str | None = None,
     z0: float | None = None,
     bin_path: str | os.PathLike[str] | None = None,
 ) -> Shape:
-    extra = f", z0={_fmt(z0)}" if z0 is not None else ""
+    extra = f", z0={_fmt(z0, 'cylinder z0')}" if z0 is not None else ""
+    size = f"{_fmt(radius, 'cylinder radius')}, {_fmt(height, 'cylinder height')}"
     return Shape(
-        f"cyl({_fmt(radius)}, {_fmt(height)}, segs={int(segs)}, axis={axis}{extra})",
+        f"cyl({size}, segs={int(segs)}, axis={axis}{extra})",
         unit=unit,
         bin_path=bin_path,
     )
@@ -444,16 +510,16 @@ def sphere(
     radius: float,
     *,
     segs: int = 32,
-    unit: str = "m",
+    unit: str | None = None,
     bin_path: str | os.PathLike[str] | None = None,
 ) -> Shape:
-    return Shape(f"sphere({_fmt(radius)}, segs={int(segs)})", unit=unit, bin_path=bin_path)
+    return Shape(f"sphere({_fmt(radius, 'sphere radius')}, segs={int(segs)})", unit=unit, bin_path=bin_path)
 
 
 def hull(*shapes: Shape, unit: str | None = None) -> Shape:
     if not shapes:
         raise ValueError("hull() requires at least one Shape")
-    u = unit or shapes[0].unit
+    u = _shared_unit("hull", unit, *(s._unit for s in shapes))
     exprs = ", ".join(s._expr for s in shapes)
     return Shape(f"hull([{exprs}])", unit=u, bin_path=shapes[0]._bin_path)
 
@@ -461,6 +527,6 @@ def hull(*shapes: Shape, unit: str | None = None) -> Shape:
 def merge(*shapes: Shape, unit: str | None = None) -> Shape:
     if not shapes:
         raise ValueError("merge() requires at least one Shape")
-    u = unit or shapes[0].unit
+    u = _shared_unit("merge", unit, *(s._unit for s in shapes))
     exprs = ", ".join(s._expr for s in shapes)
     return Shape(f"merge([{exprs}])", unit=u, bin_path=shapes[0]._bin_path)

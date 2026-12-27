@@ -241,6 +241,14 @@ pub(crate) fn closest_barycentric_on_tri(p: Vec3, t: &[Vec3; 3]) -> Option<(f64,
     if !den.is_finite() || den.abs() <= 1e-300 {
         return None;
     }
+    for (i, j) in [(0, 1), (1, 2), (0, 2)] {
+        if q == (t[i] + t[j]) * 0.5 {
+            let mut w = [0.0; 3];
+            w[i] = 0.5;
+            w[j] = 0.5;
+            return Some(((q - p).len_sq(), w));
+        }
+    }
     let (d20, d21) = (e2.dot(e0), e2.dot(e1));
     let w1 = ((d11 * d20 - d01 * d21) / den).clamp(0.0, 1.0);
     let w2 = ((d00 * d21 - d01 * d20) / den).clamp(0.0, 1.0 - w1);
@@ -2076,6 +2084,13 @@ mod p25_spatial_tests {
     use super::*;
     use crate::boolean::{boolean_op, BoolOp};
     use crate::primitives::{make_box, make_cylinder, make_sphere};
+
+    #[test]
+    fn issue_934_edge_midpoint_has_equal_weights() {
+        let t = [Vec3::ZERO, Vec3::new(1., 1., 0.), Vec3::new(0.2f32 as f64, 0., 0.)];
+        let mid = (t[1] + t[2]) * 0.5;
+        assert_eq!(closest_barycentric_on_tri(mid, &t), Some((0., [0., 0.5, 0.5])));
+    }
 
     #[test]
     fn dual_bvh_contact_accel_matches_reference_across_all_contact_kinds() {

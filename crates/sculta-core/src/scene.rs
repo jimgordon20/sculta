@@ -24,7 +24,7 @@ use crate::render::{PreviewFormat, PreviewOptions};
 use crate::units::Unit;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use thiserror::Error;
@@ -1761,6 +1761,12 @@ impl Scene {
             .values()
             .map(|entry| crate::export_opts::prepare_part(&entry.mesh, &self.export_settings))
             .collect();
+        let mut prototypes: HashMap<*const PolyMesh, Arc<PolyMesh>> = HashMap::new();
+        for inst in self.instances.values().flatten() {
+            prototypes.entry(Arc::as_ptr(&inst.mesh)).or_insert_with(|| {
+                crate::export_opts::prepare_prototype(&inst.mesh, &self.export_settings)
+            });
+        }
         let mut nodes: Vec<SceneExportNode<'_>> = Vec::with_capacity(
             self.parts.len() + self.instances.values().map(Vec::len).sum::<usize>(),
         );
@@ -1777,7 +1783,7 @@ impl Scene {
                 nodes.push(SceneExportNode {
                     name: inst.name.as_str(),
                     group: inst.group.as_deref(),
-                    mesh: &inst.mesh,
+                    mesh: &prototypes[&Arc::as_ptr(&inst.mesh)],
                     trs: inst.trs,
                 });
             }

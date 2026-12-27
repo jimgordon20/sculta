@@ -3178,11 +3178,15 @@ impl PolyMesh {
         if s.x * s.y * s.z < 0.0 {
             for f in &mut self.faces {
                 f.verts.reverse();
+                let step = f.verts.len().min(1);
+                f.verts.rotate_left(step);
                 if f.uvs.len() == f.verts.len() {
                     f.uvs.reverse();
+                    f.uvs.rotate_left(step);
                 }
                 if f.colors.len() == f.verts.len() {
                     f.colors.reverse();
+                    f.colors.rotate_left(step);
                 }
             }
         }

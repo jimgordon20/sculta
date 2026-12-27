@@ -55,8 +55,15 @@ pub fn extrude_faces(
     } else {
         s.normalized()
     };
+    if dir.is_none() && s.len() < 0.2 * sorted_selected.len() as f64 {
+        return Err(
+            "extrude: the selected faces point in different directions, so they have no common \
+             direction to move in; pass along=\"normals\" to move each one outward"
+                .into(),
+        );
+    }
     if avg_normal.len_sq() < 1e-12 {
-        return Err("extrude: selected faces have zero average normal".into());
+        return Err("extrude: direction must be non-zero".into());
     }
     let offset = avg_normal * dist;
     if !offset.is_finite() {
@@ -74,14 +81,65 @@ pub fn extrude_faces(
         let selected: HashSet<usize> = sorted_selected.iter().copied().collect();
         return extrude_inward_pocket(mesh, &selected, offset, dist, op_id);
     }
+    extrude_patch(mesh, &sorted_selected, |_| offset, Some(offset), op_id)
+}
 
+pub fn extrude_faces_along_normals(
+    mesh: &PolyMesh,
+    sel: &FaceSelector,
+    dist: f64,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    let selected = sel.select(mesh);
+    if selected.is_empty() {
+        return Err("extrude: face selector matched 0 faces".into());
+    }
+    if !dist.is_finite() || dist <= 0.0 {
+        return Err(format!(
+            "extrude: distance must be positive with along=\"normals\" (got {dist})"
+        ));
+    }
+    let mut around: Vec<smallvec::SmallVec<[Vec3; 4]>> = vec![smallvec![]; mesh.verts.len()];
+    for &fi in &selected {
+        let n = mesh.face_normal(fi);
+        for &vi in &mesh.faces[fi].verts {
+            if around[vi].iter().all(|m| m.dot(n) < 1.0 - 1e-9) {
+                around[vi].push(n);
+            }
+        }
+    }
+    let mut offsets = vec![Vec3::ZERO; mesh.verts.len()];
+    for (offset, normals) in offsets.iter_mut().zip(&around) {
+        if normals.is_empty() {
+            continue;
+        }
+        let sum = normals.iter().fold(Vec3::ZERO, |acc, &n| acc + n);
+        let dir = sum.normalized();
+        let facing = sum.len() / normals.len() as f64;
+        if facing < 0.1 {
+            return Err(
+                "extrude: selected faces around one vertex point in opposite directions".into(),
+            );
+        }
+        *offset = dir * (dist / facing);
+    }
+    extrude_patch(mesh, &selected, |v| offsets[v], None, op_id)
+}
+
+fn extrude_patch(
+    mesh: &PolyMesh,
+    sorted_selected: &[usize],
+    offset_of: impl Fn(usize) -> Vec3,
+    common: Option<Vec3>,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
     let mut out = mesh.clone();
     let nv_orig = mesh.verts.len();
     // Flat vertex duplication table + O(V + E) bucketed boundary edge detection (zero HashSets/HashMaps).
     let mut dup_map = vec![usize::MAX; nv_orig];
     let mut edge_counts = vec![0u32; nv_orig];
     let mut total_sel_edges = 0usize;
-    for &fi in &sorted_selected {
+    for &fi in sorted_selected {
         let fv = &mesh.faces[fi].verts;
         let n = fv.len();
         for i in 0..n {
@@ -96,7 +154,7 @@ pub fn extrude_faces(
     // Duplicate vertices belonging to the selected patch in ascending vertex-index order.
     for (v, slot) in dup_map.iter_mut().enumerate() {
         if *slot == 0 {
-            *slot = out.add_vert(mesh.verts[v] + offset);
+            *slot = out.add_vert(mesh.verts[v] + offset_of(v));
         }
     }
 
@@ -104,12 +162,13 @@ pub fn extrude_faces(
     // Iterate in sorted face-index order so newly allocated analytic surface IDs are deterministic.
     let mut shifted_surfs: HashMap<u32, u32> = HashMap::new();
     let cap_tag = Tag::from("cap");
-    for &fi in &sorted_selected {
+    for &fi in sorted_selected {
         for vi in &mut out.faces[fi].verts {
             *vi = dup_map[*vi];
         }
         if let Some(sr) = out.faces[fi].surface {
-            if let Some(base) = out.surfaces.get(sr.id as usize).copied() {
+            let base = out.surfaces.get(sr.id as usize).copied();
+            if let (Some(base), Some(offset)) = (base, common) {
                 let new_id = *shifted_surfs
                     .entry(sr.id)
                     .or_insert_with(|| out.add_surface(base.translated(offset)));
@@ -131,7 +190,7 @@ pub fn extrude_faces(
         acc += edge_counts[u];
     }
     let mut grouped: Vec<(u32, u8)> = vec![(0, 0); total_sel_edges];
-    for &fi in &sorted_selected {
+    for &fi in sorted_selected {
         let fv = &mesh.faces[fi].verts;
         let n = fv.len();
         for i in 0..n {
@@ -3724,9 +3783,18 @@ pub fn subsurf_catmull_clark_with_seam_creases(
 /// Count manifold edges whose adjacent face normals differ by more than `deg` degrees, split into
 /// `(convex_count, concave_count)` using exact directed half-edge orientation (#764).
 pub fn count_sharp_dihedral_edges(mesh: &PolyMesh, deg: f64) -> (usize, usize) {
+    let (convex, concave, _) = count_sharp_edges(mesh, deg);
+    (convex, concave)
+}
+
+pub fn count_concave_seam_edges(mesh: &PolyMesh, deg: f64) -> usize {
+    count_sharp_edges(mesh, deg).2
+}
+
+fn count_sharp_edges(mesh: &PolyMesh, deg: f64) -> (usize, usize, usize) {
     let n_faces = mesh.faces.len();
     if n_faces < 2 {
-        return (0, 0);
+        return (0, 0, 0);
     }
     let cos_thresh = deg.to_radians().cos();
     let face_normals: Vec<Vec3> = (0..n_faces).map(|fi| mesh.face_normal(fi)).collect();
@@ -3746,6 +3814,7 @@ pub fn count_sharp_dihedral_edges(mesh: &PolyMesh, deg: f64) -> (usize, usize) {
     half_edges.sort_unstable_by_key(|&(k, _, _)| k);
     let mut convex = 0usize;
     let mut concave = 0usize;
+    let mut seams = 0usize;
     let mut i = 0usize;
     while i < half_edges.len() {
         let key = half_edges[i].0;
@@ -3768,6 +3837,10 @@ pub fn count_sharp_dihedral_edges(mesh: &PolyMesh, deg: f64) -> (usize, usize) {
                 };
                 if n0.cross(n1).dot(e) < 0.0 {
                     concave += 1;
+                    let (a, b) = (&mesh.faces[f0], &mesh.faces[f1]);
+                    if a.surface != b.surface || a.tags != b.tags || a.op_id != b.op_id {
+                        seams += 1;
+                    }
                 } else {
                     convex += 1;
                 }
@@ -3775,7 +3848,7 @@ pub fn count_sharp_dihedral_edges(mesh: &PolyMesh, deg: f64) -> (usize, usize) {
         }
         i = j;
     }
-    (convex, concave)
+    (convex, concave, seams)
 }
 
 /// Compact intermediate all-quad topology for multi-level Catmull-Clark subdivision, avoiding
@@ -6772,9 +6845,12 @@ pub fn convex_hull_points(points: &[Vec3], op_id: u32) -> Result<PolyMesh, Strin
             *edge_counts.entry((c, a)).or_insert(0) += 1;
         }
         let mut horizon: Vec<(usize, usize)> = Vec::new();
-        for (&(u, v), &cnt) in &edge_counts {
-            if cnt == 1 && !edge_counts.contains_key(&(v, u)) {
-                horizon.push((u, v));
+        for &fi in &visible {
+            let [a, b, c] = faces[fi].0;
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                if edge_counts[&(u, v)] == 1 && !edge_counts.contains_key(&(v, u)) {
+                    horizon.push((u, v));
+                }
             }
         }
         if horizon.is_empty() {

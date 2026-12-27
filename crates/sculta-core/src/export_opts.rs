@@ -113,6 +113,17 @@ pub fn prepare_part(mesh: &Arc<PolyMesh>, settings: &ExportSettings) -> (Arc<Pol
     }
 }
 
+pub fn prepare_prototype(mesh: &Arc<PolyMesh>, settings: &ExportSettings) -> Arc<PolyMesh> {
+    let (angle, weighted) = effective_smoothing(mesh, settings);
+    if (mesh.smooth_angle_deg.filter(|a| *a > 0.0), mesh.weighted_normals) == (angle, weighted) {
+        return Arc::clone(mesh);
+    }
+    let mut m = mesh.as_ref().clone();
+    m.smooth_angle_deg = angle;
+    m.weighted_normals = weighted;
+    Arc::new(m)
+}
+
 /// Rewrite the JSON chunk of a `.glb`, leaving the binary chunk as it is.
 pub fn patch_glb_json(
     glb: &[u8],

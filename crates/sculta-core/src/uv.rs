@@ -1063,6 +1063,61 @@ fn count_bad_uv_tris(
     (bad, uv_area_abs)
 }
 
+fn overlapping_chart_faces(mesh: &PolyMesh, ch: &Chart) -> Vec<usize> {
+    let mut tris: Vec<([[f64; 2]; 3], usize)> = Vec::with_capacity(ch.faces.len() * 2);
+    for (lfi, &fi) in ch.faces.iter().enumerate() {
+        let lv = &ch.face_local_verts[lfi];
+        for t in mesh.triangulate_face_corners(fi) {
+            tris.push((t.map(|c| ch.uvs[lv[c]]), lfi));
+        }
+    }
+    let lo = |t: &[[f64; 2]; 3], k: usize| t[0][k].min(t[1][k]).min(t[2][k]);
+    let hi = |t: &[[f64; 2]; 3], k: usize| t[0][k].max(t[1][k]).max(t[2][k]);
+    tris.sort_by(|a, b| lo(&a.0, 0).total_cmp(&lo(&b.0, 0)).then(a.1.cmp(&b.1)));
+    let eps = 1e-6 * ch.w.max(ch.h);
+    let mut moved = vec![false; ch.faces.len()];
+    let mut active: Vec<usize> = Vec::new();
+    for i in 0..tris.len() {
+        let (t, face) = &tris[i];
+        active.retain(|&j| hi(&tris[j].0, 0) > lo(t, 0) + eps);
+        for &j in &active {
+            let (other, other_face) = &tris[j];
+            if other_face != face
+                && !moved[*face]
+                && !moved[*other_face]
+                && lo(t, 1) + eps < hi(other, 1)
+                && lo(other, 1) + eps < hi(t, 1)
+                && uv_tris_overlap(t, other, eps)
+            {
+                moved[(*face).max(*other_face)] = true;
+            }
+        }
+        active.push(i);
+    }
+    (0..moved.len()).filter(|&lfi| moved[lfi]).map(|lfi| ch.faces[lfi]).collect()
+}
+
+fn uv_tris_overlap(a: &[[f64; 2]; 3], b: &[[f64; 2]; 3], eps: f64) -> bool {
+    [a, b].into_iter().all(|t| {
+        (0..3).all(|i| {
+            let (p, q) = (t[i], t[(i + 1) % 3]);
+            let (nx, ny) = (q[1] - p[1], p[0] - q[0]);
+            let len = nx.hypot(ny);
+            if len <= eps {
+                return false;
+            }
+            let span = |t: &[[f64; 2]; 3]| {
+                t.iter().map(|v| (v[0] * nx + v[1] * ny) / len).fold(
+                    (f64::INFINITY, f64::NEG_INFINITY),
+                    |(lo, hi), d| (lo.min(d), hi.max(d)),
+                )
+            };
+            let ((a_lo, a_hi), (b_lo, b_hi)) = (span(a), span(b));
+            a_lo + eps < b_hi && b_lo + eps < a_hi
+        })
+    })
+}
+
 /// Slice a subset `sub_faces` directly out of an already-unwrapped zero-inversion `Chart`,
 /// preserving existing seam cuts and isometric Cylinder/Cone unroll coordinates during Pass 2 strip bisection.
 fn slice_existing_chart_uvs(mesh: &PolyMesh, parent: &Chart, sub_faces: &[usize]) -> Option<Chart> {
@@ -3145,7 +3200,6 @@ pub fn collect_split_oracle_groups(
 
 /// Fast check whether a face list has non-planar curvature (used to avoid spawning OS threads
 /// on cheap planar charts that solve in microseconds).
-#[cfg(not(target_arch = "wasm32"))]
 #[inline]
 fn chart_faces_are_curved(prep: &UvMeshPrep, faces: &[usize]) -> bool {
     let mut ref_n: Option<Vec3> = None;
@@ -3344,6 +3398,19 @@ fn unwrap_lscm_inner(
                 }
             }
             continue;
+        }
+
+        if ch.bad_tris == 0 && fl.len() >= 2 && depth < inv_max_depth && chart_faces_are_curved(prep, &fl) {
+            let moved = overlapping_chart_faces(mesh, &ch);
+            if !moved.is_empty() {
+                let kept: Vec<usize> = fl.iter().copied().filter(|fi| !moved.contains(fi)).collect();
+                for part in [kept, moved] {
+                    for comp in split_connected_components(&part, face_nbrs) {
+                        pending.push_back((comp, None, depth + 1));
+                    }
+                }
+                continue;
+            }
         }
 
         // Priority 2: bisect hollow/concave charts that waste significant atlas area

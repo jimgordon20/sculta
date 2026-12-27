@@ -1605,7 +1605,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "extrude2d" => &["z0", "z1", "d0", "d1", "y0", "y1", "x0", "x1", "plane", "holes", "rot", "rotate", "at", "center"],
         "bevel" => &["edges", "select", "w", "width", "r", "radius", "segs", "segments", "shape"],
         "shell" => &["t", "thickness", "wall", "open_top"],
-        "extrude" => &["faces", "dist", "d"],
+        "extrude" => &["faces", "dist", "d", "along"],
         "inset" => &["faces", "amt", "amount", "depth"],
         "subsurf" | "subdiv" => &["levels", "level", "n", "crease"],
         "move" | "translate" | "rot" | "rotate" | "scale" | "align_z0" | "flat" => &[],
@@ -1720,10 +1720,37 @@ struct Parser<'a> {
     /// `eval_call` / `eval_macro_call`, avoiding redundant `geometry_fingerprint()` passes across
     /// `prim(...) | mat(...) | move(...)` pipelines.
     last_fresh_certs: Option<(bool, bool, bool)>,
+    polygons: Vec<(usize, f64)>,
     /// Reusable positional-argument buffers to avoid heap alloc/free on every function/pipe/macro call.
     pos_pool: Vec<Vec<Val>>,
     /// Reusable keyword-argument buffers to avoid heap alloc/free on `mat(...)` / `cyl(..., segs=...)`.
     kw_pool: Vec<KwArgs>,
+}
+
+fn warn_sheet_side_name(scene: &mut Scene, mesh: &PolyMesh, selector: &str, ctx: &str) {
+    let named = selector
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+        .map(|word| {
+            word.strip_prefix("between:")
+                .or_else(|| word.strip_prefix("on:"))
+                .unwrap_or(word)
+        })
+        .find(|word| matches!(*word, "front" | "back"));
+    let Some(name) = named else { return };
+    let is_sheet = ["front", "back", "rim"]
+        .iter()
+        .all(|tag| mesh.faces.iter().any(|f| f.has_tag(tag)));
+    if !is_sheet {
+        return;
+    }
+    let by_direction = FaceSelector::parse_simple(name).map(|sel| sel.select(mesh));
+    let by_tag = FaceSelector::Tag(name.to_string()).select(mesh);
+    if by_direction.is_ok_and(|faces| faces != by_tag) {
+        let side = if name == "front" { "-y" } else { "+y" };
+        scene.push_warning(format!(
+            "{ctx}: '{name}' selects the faces towards {side}, not the sheet's {name} face; use \"tag:{name}\" for that"
+        ));
+    }
 }
 
 #[inline]
@@ -5565,7 +5592,11 @@ impl<'a> Parser<'a> {
                         .map_err(|e| format!("{ctx}: {e}"))?
                 }
             }
-            "extrude2d" => eval_extrude2d_call(&pos, &kw, op_id, &ctx)?,
+            "extrude2d" => {
+                let mut mesh = eval_extrude2d_call(&pos, &kw, op_id, &ctx)?;
+                sculta_core::curves::flatten_polygon_walls(&mut mesh, &self.polygons);
+                mesh
+            }
             "pipe" | "hollow_cyl" => {
                 let r_out = get_num_any(0, &["r_out", "ro", "outer", "r"], None)?;
                 let r_in = get_num_any(1, &["r_in", "ri", "inner"], None)?;
@@ -6618,6 +6649,7 @@ impl<'a> Parser<'a> {
                 let segs_req =
                     whole_count(get_num_any(1, &["segs", "segments"], Some(32.0))?, ctx)?;
                 let segs = resolve_circular_segs(self.scene, "circle2d", r, segs_req, 3, 256);
+                self.polygons.retain(|&p| p != (segs, r));
                 sculta_core::sketch2d::circle_2d(r, at, segs)
             }
             "ellipse2d" | "ellipse" => {
@@ -6651,6 +6683,9 @@ impl<'a> Parser<'a> {
                 let n = whole_count(get_num_any(0, &["n", "sides"], None)?, ctx)?;
                 let r = get_num_any(1, &["r", "radius"], None)?;
                 let rot = get_num_any(2, &["rot", "rotate"], Some(0.0))?;
+                if n >= 8 && !self.polygons.contains(&(n, r)) {
+                    self.polygons.push((n, r));
+                }
                 sculta_core::sketch2d::regpoly_2d(n, r, at, rot)
             }
         }
@@ -6764,6 +6799,13 @@ impl<'a> Parser<'a> {
                         .map_err(|e| format!("{ctx}: {e}"))?;
                     out.extend(loops);
                 }
+                for i in 0..self.polygons.len() {
+                    let (n, r) = self.polygons[i];
+                    let resized = r + d / (std::f64::consts::PI / n as f64).cos();
+                    if resized > 0.0 && !self.polygons.contains(&(n, resized)) {
+                        self.polygons.push((n, resized));
+                    }
+                }
                 Ok(region_2d_to_val(out))
             }
             "union2d" | "cut2d" | "intersect2d" => {
@@ -6810,6 +6852,7 @@ impl<'a> Parser<'a> {
                     sculta_core::sketch2d::extrude_region_2d(&loops, d0, d1, op_id)
                         .map_err(|e| format!("{ctx}: {e}"))?
                 };
+                sculta_core::curves::flatten_polygon_walls(&mut mesh, &self.polygons);
                 sculta_core::curves::orient_extrude_2d_plane(&mut mesh, plane);
                 if let Some(rot) = kw.get_any(&["rot", "rotate"]) {
                     let rv = rot.as_vec3(&ctx)?;
@@ -7616,6 +7659,7 @@ impl<'a> Parser<'a> {
                     .or(pos.first())
                     .ok_or(format!("{ctx}: missing edges selector"))?
                     .as_str(&ctx)?;
+                warn_sheet_side_name(self.scene, &mesh, sel_s, &ctx);
                 let sel = EdgeSelector::parse_simple(sel_s).map_err(|e| format!("{ctx}: {e}"))?;
                 // When edges/select is passed by keyword (e.g. `bevel(4, select="vertical")`),
                 // positional args start at width instead of edges (#859).
@@ -7667,17 +7711,29 @@ impl<'a> Parser<'a> {
                 let sel_s = kw.get("faces").or(pos.first())
                     .ok_or(format!("{ctx}: missing faces selector"))?
                     .as_str(&ctx)?;
+                warn_sheet_side_name(self.scene, &mesh, sel_s, &ctx);
                 let sel = FaceSelector::parse_simple(sel_s).map_err(|e| format!("{ctx}: {e}"))?;
                 let dist = kw.get_any(&["dist", "d"]).or(pos.get(1))
                     .ok_or(format!("{ctx}: missing dist"))?
                     .as_num(&ctx)?;
-                sculta_core::ops::extrude_faces(&mesh, &sel, dist, None, op_id)
-                    .map_err(|e| format!("{ctx}: {e}"))
+                match kw.get("along").map(|v| v.as_str(&ctx)).transpose()? {
+                    None | Some("average") => {
+                        sculta_core::ops::extrude_faces(&mesh, &sel, dist, None, op_id)
+                    }
+                    Some("normals") => {
+                        sculta_core::ops::extrude_faces_along_normals(&mesh, &sel, dist, op_id)
+                    }
+                    Some(other) => Err(format!(
+                        "along must be \"average\" or \"normals\" (got \"{other}\")"
+                    )),
+                }
+                .map_err(|e| format!("{ctx}: {e}"))
             }
             "inset" => {
                 let sel_s = kw.get("faces").or(pos.first())
                     .ok_or(format!("{ctx}: missing faces selector"))?
                     .as_str(&ctx)?;
+                warn_sheet_side_name(self.scene, &mesh, sel_s, &ctx);
                 let sel = FaceSelector::parse_simple(sel_s).map_err(|e| format!("{ctx}: {e}"))?;
                 let amt = kw.get_any(&["amt", "amount"]).or(pos.get(1))
                     .ok_or(format!("{ctx}: missing amount"))?
@@ -7726,7 +7782,10 @@ impl<'a> Parser<'a> {
                     }
                 }
                 let before_sharp = if eff_lv > 0 && crease_deg.is_none() {
-                    Some(sculta_core::ops::count_sharp_dihedral_edges(&mesh, 15.0))
+                    Some((
+                        sculta_core::ops::count_sharp_dihedral_edges(&mesh, 15.0).0,
+                        sculta_core::ops::count_concave_seam_edges(&mesh, 15.0),
+                    ))
                 } else {
                     None
                 };
@@ -7737,8 +7796,8 @@ impl<'a> Parser<'a> {
                     crease_seams,
                     op_id,
                 );
-                if let Some((conv_before, conc_before)) = before_sharp {
-                    if conc_before >= 4 {
+                if let Some((conv_before, seams_before)) = before_sharp {
+                    if seams_before >= 4 {
                         let (conv_after, _) =
                             sculta_core::ops::count_sharp_dihedral_edges(&out, 15.0);
                         if conv_after >= conv_before + 12
@@ -9364,6 +9423,7 @@ pub(crate) fn eval_pipe_inner(scene: &mut Scene, src: &str) -> Result<(), crate:
         invariant_err: None,
         name_only_mats: HashMap::new(),
         last_fresh_certs: None,
+        polygons: Vec::new(),
         pos_pool: Vec::with_capacity(4),
         kw_pool: Vec::new(),
     };

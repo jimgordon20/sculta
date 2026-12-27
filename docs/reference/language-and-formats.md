@@ -134,7 +134,11 @@ Mesh origins and animation are not preserved.
 | Selector kind | Built-in selectors |
 | --- | --- |
 | Edge selectors (`bevel`) | `vertical`, `horizontal`, `top_rim`, `bottom_rim`, `outer_rim` (outer boundary rims only), `sharp`, `sharp:<deg>`, `seam`, `between(a, b)` (e.g. `between(top, sides)` to include hole rims), `on(face)`, `boundary`, `all` |
-| Face selectors (`extrude`, `inset`, `mat`) | `top`, `bottom`, `front`, `back`, `left`, `right`, `sides`, `all` |
+| Face selectors (`extrude`, `inset`, `mat`) | `top`, `bottom`, `front`, `back`, `left`, `right`, `sides`, `all`, `"tag:<name>"` |
+
+`front` and `back` select the faces towards -Y and +Y. On a `sheet`, use `"tag:front"` and `"tag:back"` for its two large faces.
+
+`extrude` moves all selected faces in one direction, the average of their normals. Pass `along="normals"` to grow `sides` or a sheet's `rim` outward all the way round.
 
 ## Progressive `spec_topic` domains
 

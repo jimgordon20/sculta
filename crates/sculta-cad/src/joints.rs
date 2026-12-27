@@ -97,6 +97,32 @@ pub fn place_by_joint(
             "joint DOF value must be finite".into(),
         ));
     }
+    if !matches!(kind, JointKind::Rigid) {
+        if let Some(violation) = travel_violation(kind, dof_value, dof_value) {
+            return Err(CadError::InvalidOption(format!("joint {violation}")));
+        }
+    }
+    pose_by_joint(moving, host, child, kind, dof_value)
+}
+
+fn travel_violation(kind: &JointKind, lo: f64, hi: f64) -> Option<String> {
+    let (min, max, unit) = match *kind {
+        JointKind::Rigid => (0.0, 0.0, ""),
+        JointKind::Revolute { min_deg, max_deg } => (min_deg, max_deg, "°"),
+        JointKind::Slider { min_dist, max_dist } => (min_dist, max_dist, ""),
+    };
+    (lo < min - 1e-9 || hi > max + 1e-9).then(|| {
+        format!("travel [{lo:.3}{unit}, {hi:.3}{unit}] exceeds limits [{min:.3}{unit}, {max:.3}{unit}]")
+    })
+}
+
+fn pose_by_joint(
+    moving: &PolyMesh,
+    host: &JointFrame,
+    child: &JointFrame,
+    kind: &JointKind,
+    dof_value: f64,
+) -> Result<PolyMesh> {
     let (ho, hx, hy, hz) = host.orthonormal_basis()?;
     let (co, cx, cy, cz) = child.orthonormal_basis()?;
 
@@ -203,7 +229,8 @@ pub fn place_by_joint(
 
 /// Sweep `joint` from `start` to `end` in `steps` increments and check clearances against
 /// `obstacles`, distinguishing expected bearing contacts (`bearing_parts`) from real obstacle
-/// collisions and enforcing the joint's travel limits.
+/// collisions and enforcing the joint's travel limits. A bearing part may touch the moving part
+/// or run closer than `clearance_tol`, but passing through it is still a collision (#913).
 #[expect(
     clippy::too_many_arguments,
     reason = "sweep parameters mirror swing_clear/slide_clear directly"
@@ -227,46 +254,17 @@ pub fn evaluate_joint_motion(
 
     // Check travel limits first.
     let (lo, hi) = (start.min(end), start.max(end));
-    let limit_violation = match joint.kind {
-        JointKind::Rigid => {
-            if lo.abs() > 1e-9 || hi.abs() > 1e-9 {
-                Some(format!(
-                    "rigid joint '{}' cannot travel across [{lo:.2}, {hi:.2}]",
-                    joint.name
-                ))
-            } else {
-                None
-            }
-        }
-        JointKind::Revolute { min_deg, max_deg } => {
-            if lo < min_deg - 1e-9 || hi > max_deg + 1e-9 {
-                Some(format!(
-                    "revolute joint '{}' sweep [{lo:.1}°, {hi:.1}°] exceeds limits [{min_deg:.1}°, {max_deg:.1}°]",
-                    joint.name
-                ))
-            } else {
-                None
-            }
-        }
-        JointKind::Slider { min_dist, max_dist } => {
-            if lo < min_dist - 1e-9 || hi > max_dist + 1e-9 {
-                Some(format!(
-                    "slider joint '{}' sweep [{lo:.3}, {hi:.3}] exceeds limits [{min_dist:.3}, {max_dist:.3}]",
-                    joint.name
-                ))
-            } else {
-                None
-            }
-        }
-    };
+    let limit_violation = travel_violation(&joint.kind, lo, hi)
+        .map(|violation| format!("joint '{}' {violation}", joint.name));
 
     let mut bearing_ignored = Vec::new();
-    let mut active_obstacles: Vec<(&str, &PolyMesh)> = Vec::new();
+    let mut checked: Vec<(&str, &PolyMesh, bool)> = Vec::new();
     for (name, mesh) in obstacles {
         if bearing_parts.iter().any(|b| b == name) {
             bearing_ignored.push(name.clone());
+            checked.push((name.as_str(), *mesh, true));
         } else {
-            active_obstacles.push((name.as_str(), *mesh));
+            checked.push((name.as_str(), *mesh, false));
         }
     }
 
@@ -278,9 +276,12 @@ pub fn evaluate_joint_motion(
     for i in 0..=steps {
         let t = (i as f64) / (steps as f64);
         let val = start + (end - start) * t;
-        let posed = place_by_joint(moving, &joint.host, &joint.child, &joint.kind, val)?;
-        for &(obs_name, obs_mesh) in &active_obstacles {
+        let posed = pose_by_joint(moving, &joint.host, &joint.child, &joint.kind, val)?;
+        for &(obs_name, obs_mesh, is_bearing) in &checked {
             let rep = sculta_core::spatial::clearance(&posed, obs_mesh);
+            if is_bearing && !rep.intersecting {
+                continue;
+            }
             let c = if rep.intersecting {
                 -1e-3
             } else if rep.flush_contact {

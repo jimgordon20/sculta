@@ -111,24 +111,21 @@ impl AnalyticSolid {
 
         // Compute exact analytic face summaries.
         let mut faces = Vec::with_capacity(groups.len());
-        let mut cyl_records: Vec<(Vec3, Vec3, f64, f64, bool)> = Vec::new(); // (origin, axis, r, h, concave)
-        let mut z_planes: Vec<(f64, f64, bool)> = Vec::new(); // (coord, poly_area, is_top)
+        let arcs = ArcCorrections::compute(&mesh);
 
         for ((sid, same_sense), fis) in &groups {
             let surf = mesh.surfaces[*sid as usize];
             match surf {
                 AnalyticSurface::Plane { origin, normal, .. } => {
                     let n = if *same_sense { normal } else { -normal }.normalized();
-                    let poly_area = sum_face_area(&mesh, fis);
-                    if n.z.abs() > 0.9999 {
-                        z_planes.push((origin.z, poly_area, n.z > 0.0));
-                    }
+                    let cap = arcs.as_ref().and_then(|a| a.plane_area.get(sid)).copied();
+                    let area = sum_face_area(&mesh, fis) + cap.unwrap_or(0.0);
                     faces.push(AnalyticFaceSummary::Plane {
                         surface_id: *sid,
                         origin: [origin.x, origin.y, origin.z],
                         normal: [n.x, n.y, n.z],
                         mesh_face_count: fis.len(),
-                        exact_area: poly_area,
+                        exact_area: area,
                     });
                 }
                 AnalyticSurface::Cylinder {
@@ -152,10 +149,12 @@ impl AnalyticSolid {
                     } else {
                         0.0
                     };
-                    // Exact cylindrical lateral surface area: 2 * pi * r * h (tessellation-independent!).
-                    let exact_cyl_area = 2.0 * PI * radius * h;
+                    let exact_cyl_area = arcs
+                        .as_ref()
+                        .and_then(|a| a.cylinder_area.get(&(*sid, *same_sense)))
+                        .copied()
+                        .unwrap_or(2.0 * PI * radius * h);
                     let concave = !*same_sense;
-                    cyl_records.push((origin, ax, radius, h, concave));
                     faces.push(AnalyticFaceSummary::Cylinder {
                         surface_id: *sid,
                         origin: [origin.x, origin.y, origin.z],
@@ -192,69 +191,13 @@ impl AnalyticSolid {
             }
         }
 
-        // Exact analytic volume & planar cap area correction for plane+cylinder solids:
-        // Case A: pure concentric/parallel cylindrical solid or ring (all lateral faces are Z-cylinders + 2 Z-planes).
-        let all_cyls_parallel_z =
-            !cyl_records.is_empty() && cyl_records.iter().all(|c| c.1.z.abs() > 0.9999);
-        let plane_count = faces
-            .iter()
-            .filter(|f| matches!(f, AnalyticFaceSummary::Plane { .. }))
-            .count();
-        let other_count = faces
-            .iter()
-            .filter(|f| matches!(f, AnalyticFaceSummary::OtherAnalytic { .. }))
-            .count();
-
-        let exact_volume = if faceted_face_count == 0 && other_count == 0 {
-            if all_cyls_parallel_z && plane_count == 2 && z_planes.len() == 2 {
-                // Pure cylinder or ring/plate with circular outer boundary and circular bores:
-                // Exact volume = sum( +pi*r^2*h for convex cylinders, -pi*r^2*h for concave bores ).
-                let mut v = 0.0;
-                for &(_, _, r, h, concave) in &cyl_records {
-                    let cv = PI * r * r * h;
-                    if concave {
-                        v -= cv;
-                    } else {
-                        v += cv;
-                    }
-                }
-                if v > 0.0 {
-                    // Also upgrade the top/bottom planar cap exact areas to exact analytic cap area!
-                    let h_span = (z_planes[0].0 - z_planes[1].0).abs().max(1e-12);
-                    let cap_area = v / h_span;
-                    for face in &mut faces {
-                        if let AnalyticFaceSummary::Plane { exact_area, .. } = face {
-                            *exact_area = cap_area;
-                        }
-                    }
-                    Some(v)
-                } else {
-                    None
-                }
-            } else if cyl_records.is_empty() {
-                // Pure planar polyhedron: polyhedral volume is already exact!
-                Some(sculta_core::MeshInvariants::compute(&mesh).volume)
-            } else {
-                // Box/prism with cylindrical bores: compute exact stock volume from bounding box
-                // (when outer planes are axis-aligned) minus exact bore cylinder volumes.
-                let all_bores = cyl_records.iter().all(|c| c.4);
-                let bb = mesh.aabb();
-                if all_bores && bb.is_valid() && plane_count >= 6 {
-                    let sz = bb.size();
-                    let box_vol = sz.x * sz.y * sz.z;
-                    let bore_vol: f64 = cyl_records.iter().map(|c| PI * c.2 * c.2 * c.3).sum();
-                    if box_vol > bore_vol {
-                        Some(box_vol - bore_vol)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let only_planes_and_cylinders = faceted_face_count == 0
+            && !faces
+                .iter()
+                .any(|f| matches!(f, AnalyticFaceSummary::OtherAnalytic { .. }));
+        let exact_volume = arcs.filter(|_| only_planes_and_cylinders).map(|a| {
+            sculta_core::MeshInvariants::compute(&mesh).volume + a.volume
+        });
 
         let exact_area: f64 = faces
             .iter()
@@ -444,6 +387,93 @@ impl AnalyticSolid {
     }
 }
 
+struct ArcCorrections {
+    volume: f64,
+    plane_area: BTreeMap<u32, f64>,
+    cylinder_area: BTreeMap<(u32, bool), f64>,
+}
+
+impl ArcCorrections {
+    fn compute(mesh: &PolyMesh) -> Option<Self> {
+        let mut neighbors: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+        for (fi, f) in mesh.faces.iter().enumerate() {
+            for k in 0..f.verts.len() {
+                let (a, b) = (f.verts[k], f.verts[(k + 1) % f.verts.len()]);
+                neighbors.entry((a.min(b), a.max(b))).or_default().push(fi);
+            }
+        }
+        let mut out = Self {
+            volume: 0.0,
+            plane_area: BTreeMap::new(),
+            cylinder_area: BTreeMap::new(),
+        };
+        for (fi, f) in mesh.faces.iter().enumerate() {
+            let Some(sr) = f.surface else { continue };
+            let Some(AnalyticSurface::Cylinder { origin, axis, radius, .. }) =
+                mesh.surfaces.get(sr.id as usize)
+            else {
+                continue;
+            };
+            let ax = axis.normalized();
+            let tol = 1e-6 * radius.max(1e-6);
+            let sign = if sr.same_sense { 1.0 } else { -1.0 };
+            let mut columns: Vec<(Vec3, f64, f64)> = Vec::with_capacity(2);
+            for &vi in &f.verts {
+                let d = mesh.verts[vi] - *origin;
+                let t = d.dot(ax);
+                let radial = d - ax * t;
+                if (radial.len() - radius).abs() > tol {
+                    return None;
+                }
+                match columns.iter_mut().find(|c| (c.0 - radial).len() <= tol) {
+                    Some(c) => {
+                        c.1 = c.1.min(t);
+                        c.2 = c.2.max(t);
+                    }
+                    None => columns.push((radial, t, t)),
+                }
+            }
+            let [(r0, lo0, hi0), (r1, lo1, hi1)] = columns[..] else {
+                return None;
+            };
+            let angle = 2.0 * ((r1 - r0).len() / (2.0 * radius)).min(1.0).asin();
+            let segment = 0.5 * radius * radius * (angle - angle.sin());
+            let length = 0.5 * ((hi0 - lo0) + (hi1 - lo1));
+            out.volume += sign * segment * length;
+            *out.cylinder_area.entry((sr.id, sr.same_sense)).or_default() += radius * angle * length;
+
+            for k in 0..f.verts.len() {
+                let (a, b) = (f.verts[k], f.verts[(k + 1) % f.verts.len()]);
+                let [f0, f1] = neighbors[&(a.min(b), a.max(b))][..] else {
+                    return None;
+                };
+                let next = &mesh.faces[if f0 == fi { f1 } else { f0 }];
+                if next.surface == f.surface {
+                    continue;
+                }
+                let edge = mesh.verts[b] - mesh.verts[a];
+                let along = edge.dot(ax);
+                if (edge - ax * along).len() <= tol {
+                    continue;
+                }
+                if along.abs() > tol {
+                    return None;
+                }
+                let cap = next.surface?;
+                match mesh.surfaces.get(cap.id as usize) {
+                    Some(AnalyticSurface::Plane { normal, .. })
+                        if normal.normalized().dot(ax).abs() > 1.0 - 1e-9 =>
+                    {
+                        *out.plane_area.entry(cap.id).or_default() += sign * segment;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        Some(out)
+    }
+}
+
 fn sum_face_area(mesh: &PolyMesh, fis: &[usize]) -> f64 {
     let mut area = 0.0;
     for &fi in fis {
@@ -452,11 +482,13 @@ fn sum_face_area(mesh: &PolyMesh, fis: &[usize]) -> f64 {
             continue;
         }
         let p0 = mesh.verts[f.verts[0]];
+        let mut doubled = Vec3::ZERO;
         for k in 1..f.verts.len() - 1 {
             let a = mesh.verts[f.verts[k]] - p0;
             let b = mesh.verts[f.verts[k + 1]] - p0;
-            area += 0.5 * a.cross(b).len();
+            doubled += a.cross(b);
         }
+        area += 0.5 * doubled.len();
     }
     area
 }

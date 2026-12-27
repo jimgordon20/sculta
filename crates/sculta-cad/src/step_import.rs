@@ -2855,12 +2855,16 @@ fn tessellate_revolved_trimmed(
 
     let mut rims: Vec<usize> = Vec::new();
     let mut non_rims: Vec<(usize, Vec<f64>, Vec<f64>)> = Vec::new();
+    let mut notched: Vec<usize> = Vec::new();
     for (li, (pts, _)) in loops.iter().enumerate() {
         let Some((angs, zs, winding)) = unwrap_revolved_loop(pts, origin, ax, u, v) else {
             return false;
         };
         if winding.abs() > std::f64::consts::PI && ordered_rim(pts, origin, ax).is_some() {
             rims.push(li);
+        } else if (winding.abs() - tau).abs() < 1e-6 {
+            rims.push(li);
+            notched.push(li);
         } else if winding.abs() < 0.25 {
             non_rims.push((li, angs, zs));
         } else {
@@ -2869,48 +2873,25 @@ fn tessellate_revolved_trimmed(
     }
 
     // Case 1: Two full-revolution rims + 1 or more interior hole loops (window, cross-hole, etc.).
-    if rims.len() == 2 && !non_rims.is_empty() {
+    if rims.len() == 2 && !(non_rims.is_empty() && notched.is_empty()) {
         let (ra, rb) = (&loops[rims[0]].0, &loops[rims[1]].0);
         let dz = (rim_center(rb) - rim_center(ra)).dot(ax);
         if dz.abs() <= 1e-9 {
             return false;
         }
-        let (bot_pts, top_pts) = if dz > 0.0 { (ra, rb) } else { (rb, ra) };
-        let Some(mut lower) = ordered_rim(bot_pts, origin, ax) else {
-            return false;
-        };
-        let Some(mut upper) = ordered_rim(top_pts, origin, ax) else {
-            return false;
-        };
-        for item in &mut lower {
-            let d = item.1 - origin;
-            item.0 = d.dot(v).atan2(d.dot(u));
-        }
-        for item in &mut upper {
-            let d = item.1 - origin;
-            item.0 = d.dot(v).atan2(d.dot(u));
-        }
-        let normalize_ordered = |rim: &mut Vec<(f64, Vec3)>| -> bool {
-            let Some(start) = rim
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| a.0.total_cmp(&b.0))
-                .map(|(i, _)| i)
-            else {
-                return false;
-            };
-            rim.rotate_left(start);
-            if rim.len() < 3 {
-                return false;
+        let (bot, top) = if dz > 0.0 { (rims[0], rims[1]) } else { (rims[1], rims[0]) };
+        let unwrap_rim = |li: usize| -> Option<Vec<(f64, Vec3)>> {
+            let pts = &loops[li].0;
+            let (angs, _, winding) = unwrap_revolved_loop(pts, origin, ax, u, v)?;
+            let mut rim: Vec<(f64, Vec3)> = angs.into_iter().zip(pts.iter().copied()).collect();
+            if winding < 0.0 {
+                rim.reverse();
             }
-            if rim[1].0 > rim[rim.len() - 1].0 {
-                rim[1..].reverse();
-            }
-            true
+            Some(rim)
         };
-        if !normalize_ordered(&mut lower) || !normalize_ordered(&mut upper) {
+        let (Some(mut lower), Some(mut upper)) = (unwrap_rim(bot), unwrap_rim(top)) else {
             return false;
-        }
+        };
 
         let mut forbidden: Vec<(f64, f64)> = Vec::with_capacity(non_rims.len());
         let mut hole_ranges: Vec<(f64, f64)> = Vec::with_capacity(non_rims.len());
@@ -2922,6 +2903,15 @@ fn tessellate_revolved_trimmed(
             }
             hole_ranges.push((a_min, a_max));
             forbidden.push((a_min - 1e-3, a_max + 1e-3));
+        }
+        for &li in &notched {
+            let rim = if li == bot { &lower } else { &upper };
+            for (i, &(a, _)) in rim.iter().enumerate() {
+                let b = if i + 1 < rim.len() { rim[i + 1].0 } else { rim[0].0 + tau };
+                if b - a <= 1e-6 {
+                    forbidden.push((b.min(a) - 1e-3, b.max(a) + 1e-3));
+                }
+            }
         }
         let Some((gap_start, gap_len)) = widest_angular_gap(&forbidden) else {
             return false;
@@ -2962,26 +2952,22 @@ fn tessellate_revolved_trimmed(
             return false;
         };
 
-        lower.rotate_left(b_idx);
-        upper.rotate_left(t_idx);
-        let a_b0 = lower[0].0;
-        for k in 1..lower.len() {
-            while lower[k].0 < lower[k - 1].0 - 1e-9 {
-                lower[k].0 += tau;
+        for (rim, start) in [(&mut lower, b_idx), (&mut upper, t_idx)] {
+            for item in &mut rim[..start] {
+                item.0 += tau;
+            }
+            rim.rotate_left(start);
+            let turns = (rim[0].0 / tau).round() * tau;
+            for item in rim.iter_mut() {
+                item.0 -= turns;
             }
         }
-        while upper[0].0 - a_b0 > std::f64::consts::PI {
-            upper[0].0 -= tau;
-        }
-        while upper[0].0 - a_b0 < -std::f64::consts::PI {
-            upper[0].0 += tau;
+        let a_b0 = lower[0].0;
+        let turns = ((upper[0].0 - a_b0) / tau).round() * tau;
+        for item in &mut upper {
+            item.0 -= turns;
         }
         let a_t0 = upper[0].0;
-        for k in 1..upper.len() {
-            while upper[k].0 < upper[k - 1].0 - 1e-9 {
-                upper[k].0 += tau;
-            }
-        }
 
         let lower_vids: Vec<usize> = lower.iter().map(|&(_, p)| mesh.add_vert(p)).collect();
         let upper_vids: Vec<usize> = upper.iter().map(|&(_, p)| mesh.add_vert(p)).collect();
